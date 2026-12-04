@@ -354,8 +354,8 @@ int read_message(int client_file, int client_fd, int length){
     while (ptr != NULL) {
         if (ptr->client_file == client_file && ptr->client_fd == client_fd) {
             if (ptr->mode != 'R') {
-		send_error(client_fd, 12);
-	    	return -1;	
+                send_error(client_fd, 12);
+	            return -1;
                 send_error(client_fd, 14);
                 return -1;
             }
@@ -404,8 +404,8 @@ int write_message(int client_file, int client_fd, int length, char *buf){
     }
 
     if(ptr ->mode != 'W'){
-	send_error(client_fd, 12);
-	return -1;
+        send_error(client_fd, 12);
+        return -1;
         send_error(client_fd, 13);
         return -1;
     }
@@ -629,7 +629,7 @@ void receive_message(int client_fd) {
                 if (errno != 0 || *endptr != '\0' || payload_length < 0 || payload_length > 4096) {
                     send_error(client_fd, 1);
                	    return;
-		}
+		        }
 
                 // Calculate total message size:
                 // header + payload + final '|'.
@@ -647,10 +647,9 @@ void receive_message(int client_fd) {
 
                 if (buff[total_length - 1] != '|') {
                    send_error(client_fd, 1);
-		   return;
+                    return;
 
-
-		    char *newline = memchr(buff, '\n', used);
+                    char *newline = memchr(buff, '\n', used);
                     if (newline == NULL) {
                         break;
                     }
@@ -709,8 +708,8 @@ void receive_message(int client_fd) {
                 }
                 else {
                 	pthread_mutex_lock(&file_list_lock);    
-			list_message(client_fd);
-			pthread_mutex_unlock(&file_list_lock);
+			        list_message(client_fd);
+			        pthread_mutex_unlock(&file_list_lock);
                 }
             }
 
@@ -733,10 +732,10 @@ void receive_message(int client_fd) {
                         send_error(client_fd, 1);
                     }
                     else {
-			pthread_mutex_lock(&file_list_lock);
+			            pthread_mutex_lock(&file_list_lock);
                         open_message(mode[0], (int)fd, client_fd, filename);
                     	pthread_mutex_unlock(&file_list_lock);
-		    }
+		            }
                 }
             }
 
@@ -756,9 +755,9 @@ void receive_message(int client_fd) {
                         send_error(client_fd, 1);
                     }
                     else {
-			pthread_mutex_lock(&file_list_lock);
+		            	pthread_mutex_lock(&file_list_lock);   
                         close_message((int)fd, client_fd);
-			pthread_mutex_unlock(&file_list_lock);
+		            	pthread_mutex_unlock(&file_list_lock);
                     }
                 }
             }
@@ -783,19 +782,19 @@ void receive_message(int client_fd) {
                         errno = 0;
                         long length = strtol(length_string, &endptr, 10);
 			
-			if (errno == 0 && *endptr == '\0' && length > 4096) {
-				length = 4096;
-			}
+                        if (errno == 0 && *endptr == '\0' && length > 4096) {
+                            length = 4096;
+                        }
 
                         if (errno != 0 || *endptr != '\0' || length <= 0 || length > 4096) {
                             send_error(client_fd, 1);
                         }
-			else {
-			pthread_mutex_lock(&file_list_lock);
-                        read_message((int)fd, client_fd, (int)length);
-                    	pthread_mutex_unlock(&file_list_lock);
-			}
-		    }
+                        else {
+                        pthread_mutex_lock(&file_list_lock);
+                                    read_message((int)fd, client_fd, (int)length);
+                                    pthread_mutex_unlock(&file_list_lock);
+                        }
+		            }
                 }
             }
             else if(strcmp(message_type, "WR") == 0){
@@ -834,10 +833,10 @@ void receive_message(int client_fd) {
                         send_error(client_fd, 1);
                     }
                     else {
-			pthread_mutex_lock(&file_list_lock);
-                        write_message((int)client_file, client_fd, (int)length, payload);
-                    	pthread_mutex_unlock(&file_list_lock);
-		    }
+                    pthread_mutex_lock(&file_list_lock);
+                                write_message((int)client_file, client_fd, (int)length, payload);
+                                pthread_mutex_unlock(&file_list_lock);
+                    }
                 }
             }
 
