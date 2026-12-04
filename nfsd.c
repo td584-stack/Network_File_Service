@@ -354,7 +354,7 @@ int read_message(int client_file, int client_fd, int length){
     while (ptr != NULL) {
         if (ptr->client_file == client_file && ptr->client_fd == client_fd) {
             if (ptr->mode != 'R') {
-		send_error(cleint_fd, 12);
+		send_error(client_fd, 12);
 	    	return -1;	
                 send_error(client_fd, 14);
                 return -1;
@@ -404,7 +404,7 @@ int write_message(int client_file, int client_fd, int length, char *buf){
     }
 
     if(ptr ->mode != 'W'){
-	send_error(cleint_fd, 12);
+	send_error(client_fd, 12);
 	return -1;
         send_error(client_fd, 13);
         return -1;
@@ -646,7 +646,7 @@ void receive_message(int client_fd) {
                 }
 
                 if (buff[total_length - 1] != '|') {
-                   send_error(cleint_fd, 1);
+                   send_error(client_fd, 1);
 		   return;
 
 
@@ -783,7 +783,7 @@ void receive_message(int client_fd) {
                         errno = 0;
                         long length = strtol(length_string, &endptr, 10);
 			
-			if (errno = 0 || *endptr != '\0' && length > 4096) {
+			if (errno == 0 && *endptr == '\0' && length > 4096) {
 				length = 4096;
 			}
 
@@ -880,10 +880,10 @@ static void *client_thread(void *arg){
 	int client_fd = *(int *)arg;
 	free(arg);
 
-	recieve_message(cleint_fd);
+	receive_message(client_fd);
 
 	pthread_mutex_lock(&file_list_lock);
-	release_cleint_files(client_fd);
+	release_client_files(client_fd);
 	pthread_mutex_unlock(&file_list_lock);
 
 	close(client_fd);
