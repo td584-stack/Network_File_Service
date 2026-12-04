@@ -143,7 +143,13 @@ void send_text(int client_fd, const char *message, size_t length){
 }
 
 //messages from client
-int list_message();
+//
+//LI
+int list_message(){
+    //TODO
+}
+
+//OP
 int open_message(char mode, int fd, int client_fd, char *name){
     if(mode != 'R' && mode != 'W'){
         fprintf(stderr,"Invalid mode for Open.\n");
@@ -223,9 +229,120 @@ int open_message(char mode, int fd, int client_fd, char *name){
     send_ok(client_fd);
     return 0;
 }
-int close_message(int fd);
-int read_message(int fd, int length);
-int write_message(int fd, int length, char *buf);
+
+//CL
+int close_message(int client_file, int client_fd) {
+    OpenFile *ptr = file_list;
+    OpenFile *prev = NULL;
+    while (ptr != NULL) {
+
+        if (ptr->client_file == client_file && ptr->client_fd == client_fd) {
+            if(close(ptr->fd)==-1){
+                perror("close");
+                return -1;
+            }
+            if (prev == NULL) {
+                file_list = ptr->next;
+            }
+            else {
+                prev->next = ptr->next;
+            }
+            free(ptr->filename);
+            free(ptr);
+            send_ok(client_fd);
+            return 0;
+        }
+
+        prev = ptr;
+        ptr = ptr->next;
+    }
+
+    send_error(client_fd, 12);
+    return -1;
+}
+
+//RE
+int read_message(int client_file, int client_fd, int length){
+    if (length <= 0 || length > 4096) {
+        send_error(client_fd, 1);
+        return -1;
+    }
+    OpenFile *ptr = file_list;
+    while (ptr != NULL) {
+        if (ptr->client_file == client_file && ptr->client_fd == client_fd) {
+            if (ptr->mode != 'R') {
+                send_error(client_fd, 14);
+                return -1;
+            }
+            char *buffer = malloc(length);
+            if(buffer == NULL){
+                perror("malloc");
+                send_error(client_fd, 10);
+                return -1;
+            }
+            ssize_t bytes_read;
+            do {
+                bytes_read = read(ptr->fd, buffer, length);
+            } while (bytes_read == -1 && errno == EINTR);
+            if(bytes_read == -1){
+                perror("read");
+                free(buffer);
+                send_error(client_fd, 10);
+                return -1;
+            }
+            send_text(client_fd, buffer, bytes_read);
+            free(buffer);
+            return 0;
+        }
+        ptr = ptr->next;
+    }
+    send_error(client_fd, 12);
+    return -1;
+}
+
+//WR
+int write_message(int client_file, int client_fd, int length, char *buf){
+    if (length < 0 || length > 4096) {
+        send_error(client_fd, 1);
+        return -1;
+    }
+
+    OpenFile *ptr = file_list;
+
+    while(ptr!= NULL && !(ptr->client_file == client_file && ptr->client_fd == client_fd) ){
+        ptr = ptr -> next;
+    }
+
+    if(ptr == NULL){
+        send_error(client_fd, 12);
+        return -1;
+    }
+
+    if(ptr ->mode != 'W'){
+        send_error(client_fd, 13);
+        return -1;
+    }
+
+    size_t total_written = 0;
+
+    while (total_written < (size_t)length) {
+        ssize_t bytes_written;
+        do{
+            bytes_written = write( ptr->fd, buf + total_written, (size_t)length - total_written);
+        } while (bytes_written == -1 && errno == EINTR);
+
+        if(bytes_written <= 0){
+            perror("write");
+            send_error(client_fd, 10);
+            return -1;
+        }
+
+        total_written += bytes_written;
+    }
+    send_ok(client_fd);
+    return 0;
+    
+}
 
 //receive message
 void receive_message(int client_fd) {
@@ -233,8 +350,7 @@ void receive_message(int client_fd) {
     size_t used = 0;
 
     while (true) {
-        ssize_t bytes = recv(client_fd, buff + used,
-                             sizeof(buff) - used, 0);
+        ssize_t bytes = recv(client_fd, buff + used, sizeof(buff) - used, 0);
 
         if (bytes == -1) {
             if (errno == EINTR) {
@@ -250,14 +366,18 @@ void receive_message(int client_fd) {
         }
 
         used += bytes;
-
-        // Process complete messages
+        // handle messages
+        //LI, OP, CL, RE, WR, OK, TX, ER
+        //OK, TX, ER are sent by server
+        while (used > 0 && (buff[0] == '\n' || buff[0] == '\r')) {
+            memmove(buff, buff + 1, used - 1);
+            used--;
+        }
         while (used >= 3) {
             char message_type[3];
             memcpy(message_type, buff, 2);
             message_type[2] = '\0';
 
-            // Determine how many delimiters this message needs
             int expected = -1;
 
             if (strcmp(message_type, "LI") == 0) {
@@ -280,28 +400,98 @@ void receive_message(int client_fd) {
                 used = 0;
                 break;
             }
-
-            // Find the end of the complete message
-            int count = 0;
             size_t message_len = 0;
 
-            for (size_t i = 0; i < used; i++) {
-                if (buff[i] == '|') {
-                    count++;
+            if (strcmp(message_type, "WR") == 0) {
+                char *first = memchr(buff, '|', used);
+                char *second = first ? memchr(first + 1, '|', used - (first + 1 - buff)) : NULL;
+                char *third = second ? memchr(second + 1, '|', used - (second + 1 - buff)) : NULL;
 
-                    if (count == expected) {
-                        message_len = i + 1;
+                if (third == NULL) {
+                    break; 
+                }
+                char length_string[32];
+                size_t length_size = third - (second + 1);
+
+                if (length_size == 0 || length_size >= sizeof(length_string)) {
+                    send_error(client_fd, 1);
+                    break;
+                }
+
+                memcpy(length_string, second + 1, length_size);
+                length_string[length_size] = '\0';
+
+                char *endptr;
+                errno = 0;
+                long payload_length = strtol(length_string, &endptr, 10);
+
+                if (errno != 0 || *endptr != '\0' || payload_length < 0 || payload_length > 4096) {
+                    send_error(client_fd, 1);
+                    break;
+                }
+
+                // Calculate total message size:
+                // header + payload + final '|'.
+                size_t header_length = (third + 1) - buff;
+                size_t total_length = header_length + (size_t)payload_length + 1;
+
+                if (total_length > sizeof(buff)) {
+                    send_error(client_fd, 1);
+                    break;
+                }
+
+                if (used < total_length) {
+                    break; // Wait for the rest of the payload.
+                }
+
+                if (buff[total_length - 1] != '|') {
+                    char *newline = memchr(buff, '\n', used);
+                    if (newline == NULL) {
                         break;
                     }
+
+                    send_error(client_fd, 1);
+                    size_t discard = newline - buff + 1;
+                    memmove(buff, buff + discard, used - discard);
+                    used -= discard;
+
+                    continue;
+                }
+
+                message_len = total_length;
+                
+            }
+            else {
+                int count = 0;
+
+                for (size_t i = 0; i < used; i++) {
+                    if (buff[i] == '|') {
+                        count++;
+
+                        if (count == expected) {
+                            message_len = i + 1;
+                            break;
+                        }
+                    }
+                }
+
+                if (message_len == 0) {
+                    char *newline = memchr(buff, '\n', used);
+
+                        if (newline != NULL) {
+                            send_error(client_fd, 1);
+
+                            size_t discard = newline - buff + 1;
+                            memmove(buff, buff + discard, used - discard);
+                            used -= discard;
+
+                            continue;
+                        }
+                    break;
                 }
             }
 
-            // Message is incomplete; wait for more data
-            if (message_len == 0) {
-                break;
-            }
 
-            // Make a null-terminated copy without final delimiter
             char message[4096];
             memcpy(message, buff, message_len - 1);
             message[message_len - 1] = '\0';
@@ -316,10 +506,9 @@ void receive_message(int client_fd) {
                 char *mode = strtok(NULL, "|");
                 char *fd_string = strtok(NULL, "|");
                 char *filename = strtok(NULL, "|");
+                char *extra = strtok(NULL, "|");
 
-                if (type == NULL || mode == NULL ||
-                    fd_string == NULL || filename == NULL ||
-                    strlen(mode) != 1) {
+                if (type == NULL || mode == NULL ||fd_string == NULL || filename == NULL || strlen(mode) != 1 || extra != NULL) {
                     send_error(client_fd, 1);
                 }
                 else {
@@ -327,27 +516,102 @@ void receive_message(int client_fd) {
                     errno = 0;
                     long fd = strtol(fd_string, &endptr, 10);
 
-                    if (errno != 0 || *endptr != '\0' ||
-                        fd < 0 || fd > 2147483647) {
+                    if (errno != 0 || *endptr != '\0' || fd < 0 || fd > 2147483647) {
                         send_error(client_fd, 1);
                     }
                     else {
-                        open_message(mode[0], (int)fd,
-                                     client_fd, filename);
+                        open_message(mode[0], (int)fd, client_fd, filename);
                     }
                 }
             }
 
             else if (strcmp(message_type, "CL") == 0) {
-                // TODO: Handle close request
+                char *type = strtok(message, "|");
+                char *fd_string = strtok(NULL, "|");
+                char *extra = strtok(NULL, "|");
+                if (type == NULL ||fd_string == NULL||extra != NULL) {
+                    send_error(client_fd, 1);
+                }
+                else{
+                    char *endptr;
+                    errno = 0;
+                    long fd = strtol(fd_string, &endptr, 10);
+
+                    if (errno != 0 || *endptr != '\0' || fd < 0 || fd > 2147483647) {
+                        send_error(client_fd, 1);
+                    }
+                    else {
+                        close_message((int)fd, client_fd);
+                    }
+                }
             }
 
             else if (strcmp(message_type, "RE") == 0) {
-                // TODO: Handle read request
-            }
+                char *type = strtok(message, "|");
+                char *fd_string = strtok(NULL, "|");
+                char *length_string = strtok(NULL, "|");
+                char *extra = strtok(NULL, "|");
+                if (type == NULL ||fd_string == NULL||length_string == NULL||extra != NULL) {
+                    send_error(client_fd, 1);
+                }
+                else{
+                    char *endptr;
+                    errno = 0;
+                    long fd = strtol(fd_string, &endptr, 10);
 
-            else if (strcmp(message_type, "WR") == 0) {
-                // TODO: Handle write request
+                    if (errno != 0 || *endptr != '\0' || fd < 0 || fd > 2147483647) {
+                        send_error(client_fd, 1);
+                    }
+                    else {
+                        errno = 0;
+                        long length = strtol(length_string, &endptr, 10);
+
+                        if (errno != 0 || *endptr != '\0' ||length <= 0 || length > 4096) {
+                            send_error(client_fd, 1);
+                        }
+                        read_message((int)fd, client_fd, (int)length);
+                    }
+                }
+            }
+            else if(strcmp(message_type, "WR") == 0){
+                char *first = strchr(message, '|');
+                char *second = first ? strchr(first + 1, '|') : NULL;
+                char *third = second ? strchr(second + 1, '|') : NULL;
+
+                if (first == NULL || second == NULL || third == NULL) {
+                    send_error(client_fd, 1);
+                }
+                else {
+                    *first = '\0';
+                    *second = '\0';
+                    *third = '\0';
+
+                    char *client_file_string = first + 1;
+                    char *length_string = second + 1;
+                    char *payload = third + 1;
+
+                    char *endptr1;
+                    errno = 0;
+                    long client_file = strtol(client_file_string, &endptr1, 10);
+
+                    bool invalid_client_file =
+                        errno != 0 || *endptr1 != '\0' ||
+                        client_file < 0 || client_file > 2147483647;
+
+                    char *endptr2;
+                    errno = 0;
+                    long length = strtol(length_string, &endptr2, 10);
+
+                    bool invalid_length =
+                        errno != 0 || *endptr2 != '\0' || length < 0 || length > 4096;
+
+                    if (invalid_client_file || invalid_length) {
+                        send_error(client_fd, 1);
+                    }
+                    else {
+                        write_message((int)client_file, client_fd, (int)length, payload);
+                    }
+                }
             }
 
             // Remove the processed message from the buffer
@@ -397,7 +661,5 @@ int main(int argc, char *argv[]){
 
         close(client_fd);
     }
-    
-
     return 0;
 }
