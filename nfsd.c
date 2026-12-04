@@ -16,9 +16,17 @@
 #include <sys/uio.h>
 #include <dirent.h>
 #include <poll.h>
+#include <signal.h>
 #include "nfsd.h"
 
 static OpenFile *file_list = NULL;
+
+
+static pthread_mutex_t file_list_lock = PTHREAD_MUTEX_INITIALIZER;
+
+
+static __thread char * strtok_state;
+#define strtok(str, delim) strtok_r((str),(delim),&strtok_state)
 //socket
 //
 //server
@@ -346,6 +354,8 @@ int read_message(int client_file, int client_fd, int length){
     while (ptr != NULL) {
         if (ptr->client_file == client_file && ptr->client_fd == client_fd) {
             if (ptr->mode != 'R') {
+		send_error(cleint_fd, 12);
+	    	return -1;	
                 send_error(client_fd, 14);
                 return -1;
             }
@@ -394,6 +404,8 @@ int write_message(int client_file, int client_fd, int length, char *buf){
     }
 
     if(ptr ->mode != 'W'){
+	send_error(cleint_fd, 12);
+	return -1;
         send_error(client_fd, 13);
         return -1;
     }
@@ -418,6 +430,104 @@ int write_message(int client_file, int client_fd, int length, char *buf){
     return 0;
     
 }
+
+#define MAX_LARGE_WRITE (64L * 1024 * 1024)
+
+static int large_write(int client_fd, char *buff, size_t used,
+                       char *first, char *second, char *third, long payload_length) {
+    char fd_string[32];
+    size_t fd_len = second - (first + 1);
+    if (fd_len == 0 || fd_len >= sizeof(fd_string)) {
+        send_error(client_fd, 1);
+        return -1;
+    }
+    memcpy(fd_string, first + 1, fd_len);
+    fd_string[fd_len] = '\0';
+
+    char *endptr;
+    errno = 0;
+    long client_file = strtol(fd_string, &endptr, 10);
+    if (errno != 0 || *endptr != '\0' || client_file < 0 || client_file > 2147483647) {
+        send_error(client_fd, 1);
+        return -1;
+    }
+    if (payload_length > MAX_LARGE_WRITE) {
+        send_error(client_fd, 1);
+        return -1;
+    }
+
+    char *payload = malloc((size_t)payload_length);
+    if (payload == NULL) {
+        perror("malloc");
+        send_error(client_fd, 10);
+        return -1;
+    }
+
+    // payload bytes already sitting in buff after the header
+    size_t header_length = (third + 1) - buff;
+    size_t have = used - header_length;
+    memcpy(payload, third + 1, have);
+
+    // the rest comes straight off the socket
+    while (have < (size_t)payload_length) {
+        ssize_t r = recv(client_fd, payload + have, (size_t)payload_length - have, 0);
+        if (r == -1 && errno == EINTR) continue;
+        if (r <= 0) {
+            free(payload);
+            return -1;
+        }
+        have += (size_t)r;
+    }
+
+    char last;
+    ssize_t r;
+    do {
+        r = recv(client_fd, &last, 1, 0);
+    } while (r == -1 && errno == EINTR);
+    if (r <= 0) {
+        free(payload);
+        return -1;
+    }
+    if (last != '|') {
+        send_error(client_fd, 1);
+        free(payload);
+        return -1;
+    }
+
+    pthread_mutex_lock(&file_list_lock);
+    OpenFile *ptr = file_list;
+    while (ptr != NULL && !(ptr->client_file == client_file && ptr->client_fd == client_fd)) {
+        ptr = ptr->next;
+    }
+    if (ptr == NULL || ptr->mode != 'W') {
+        send_error(client_fd, 12);
+    }
+    else {
+        size_t total_written = 0;
+        bool failed = false;
+        while (total_written < (size_t)payload_length) {
+            ssize_t w = write(ptr->fd, payload + total_written, (size_t)payload_length - total_written);
+            if (w == -1 && errno == EINTR) continue;
+            if (w <= 0) {
+                perror("write");
+                failed = true;
+                break;
+            }
+            total_written += (size_t)w;
+        }
+        if (failed) {
+            send_error(client_fd, 10);
+        }
+        else {
+            send_ok(client_fd);
+        }
+    }
+    pthread_mutex_unlock(&file_list_lock);
+
+    free(payload);
+    return 0;
+}
+
 
 //receive message
 void receive_message(int client_fd) {
@@ -449,7 +559,12 @@ void receive_message(int client_fd) {
             used--;
         }
         while (used >= 3) {
-            char message_type[3];
+           if (buff[2] != '|') {
+		send_error(client_fd, 1);
+		return;
+	  	}
+		
+	    char message_type[3];
             memcpy(message_type, buff, 2);
             message_type[2] = '\0';
 
@@ -472,7 +587,8 @@ void receive_message(int client_fd) {
             }
             else {
                 fprintf(stderr, "Unrecognized message type.\n");
-                used = 0;
+                send_error(client_fd, 1);
+		used = 0;
                 break;
             }
             size_t message_len = 0;
@@ -490,7 +606,7 @@ void receive_message(int client_fd) {
 
                 if (length_size == 0 || length_size >= sizeof(length_string)) {
                     send_error(client_fd, 1);
-                    break;
+                    return;
                 }
 
                 memcpy(length_string, second + 1, length_size);
@@ -500,10 +616,20 @@ void receive_message(int client_fd) {
                 errno = 0;
                 long payload_length = strtol(length_string, &endptr, 10);
 
+		if (errno == 0 && *endptr == '\0' && payload_length >= 0 &&
+                    (size_t)((third + 1) - buff) + (size_t)payload_length + 1 > sizeof(buff)) {
+                    if (large_write(client_fd, buff, used, first, second, third, payload_length) == -1) {
+                        return;
+                    }
+                    used = 0;
+                    continue;
+                }
+	
+
                 if (errno != 0 || *endptr != '\0' || payload_length < 0 || payload_length > 4096) {
                     send_error(client_fd, 1);
-                    break;
-                }
+               	    return;
+		}
 
                 // Calculate total message size:
                 // header + payload + final '|'.
@@ -512,7 +638,7 @@ void receive_message(int client_fd) {
 
                 if (total_length > sizeof(buff)) {
                     send_error(client_fd, 1);
-                    break;
+                    return;
                 }
 
                 if (used < total_length) {
@@ -520,7 +646,11 @@ void receive_message(int client_fd) {
                 }
 
                 if (buff[total_length - 1] != '|') {
-                    char *newline = memchr(buff, '\n', used);
+                   send_error(cleint_fd, 1);
+		   return;
+
+
+		    char *newline = memchr(buff, '\n', used);
                     if (newline == NULL) {
                         break;
                     }
@@ -566,7 +696,6 @@ void receive_message(int client_fd) {
                 }
             }
 
-
             char message[4096];
             memcpy(message, buff, message_len - 1);
             message[message_len - 1] = '\0';
@@ -579,7 +708,9 @@ void receive_message(int client_fd) {
                     send_error(client_fd, 1);
                 }
                 else {
-                    list_message(client_fd);
+                	pthread_mutex_lock(&file_list_lock);    
+			list_message(client_fd);
+			pthread_mutex_unlock(&file_list_lock);
                 }
             }
 
@@ -602,8 +733,10 @@ void receive_message(int client_fd) {
                         send_error(client_fd, 1);
                     }
                     else {
+			pthread_mutex_lock(&file_list_lock);
                         open_message(mode[0], (int)fd, client_fd, filename);
-                    }
+                    	pthread_mutex_unlock(&file_list_lock);
+		    }
                 }
             }
 
@@ -623,7 +756,9 @@ void receive_message(int client_fd) {
                         send_error(client_fd, 1);
                     }
                     else {
+			pthread_mutex_lock(&file_list_lock);
                         close_message((int)fd, client_fd);
+			pthread_mutex_unlock(&file_list_lock);
                     }
                 }
             }
@@ -647,12 +782,20 @@ void receive_message(int client_fd) {
                     else {
                         errno = 0;
                         long length = strtol(length_string, &endptr, 10);
+			
+			if (errno = 0 || *endptr != '\0' && length > 4096) {
+				length = 4096;
+			}
 
-                        if (errno != 0 || *endptr != '\0' ||length <= 0 || length > 4096) {
+                        if (errno != 0 || *endptr != '\0' || length <= 0 || length > 4096) {
                             send_error(client_fd, 1);
                         }
+			else {
+			pthread_mutex_lock(&file_list_lock);
                         read_message((int)fd, client_fd, (int)length);
-                    }
+                    	pthread_mutex_unlock(&file_list_lock);
+			}
+		    }
                 }
             }
             else if(strcmp(message_type, "WR") == 0){
@@ -691,8 +834,10 @@ void receive_message(int client_fd) {
                         send_error(client_fd, 1);
                     }
                     else {
+			pthread_mutex_lock(&file_list_lock);
                         write_message((int)client_file, client_fd, (int)length, payload);
-                    }
+                    	pthread_mutex_unlock(&file_list_lock);
+		    }
                 }
             }
 
@@ -707,6 +852,44 @@ void receive_message(int client_fd) {
         }
     }
 }
+
+static void release_client_files(int client_fd) {
+	OpenFile *ptr = file_list;
+	OpenFile *prev = NULL;
+	while(ptr != NULL){
+		OpenFile *next = ptr->next;
+		if(ptr->client_fd == client_fd) {
+			close(ptr->fd);
+			if(prev == NULL){
+				file_list = next;
+			}
+			else{
+				prev->next = next;
+			}
+			free(ptr->filename);
+			free(ptr);
+		}
+		else {
+			prev = ptr;
+		}
+		ptr = next;
+	}
+}
+
+static void *client_thread(void *arg){
+	int client_fd = *(int *)arg;
+	free(arg);
+
+	recieve_message(cleint_fd);
+
+	pthread_mutex_lock(&file_list_lock);
+	release_cleint_files(client_fd);
+	pthread_mutex_unlock(&file_list_lock);
+
+	close(client_fd);
+	return NULL;
+}
+
 
 //main
 int main(int argc, char *argv[]){
@@ -734,10 +917,30 @@ int main(int argc, char *argv[]){
         exit(EXIT_FAILURE);
     }
 
+    signal(SIGPIPE, SIG_IGN);
+
     int server_fd = create_server_socket(argv[1]);
 
     while (true){//for multiple clients
         int client_fd = client_accept(server_fd);
+	
+	int *arg = malloc(sizeof(int));
+	if(arg == NULL) {
+		perror("malloc");
+		close(client_fd);
+		continue;
+	}
+	*arg = client_fd;
+	pthread_t tid;
+	if(pthread_create(&tid, NULL, client_thread, arg) != 0) {
+		perror("pthread_create");
+		free(arg);
+		close(client_fd);
+		continue;
+	}
+	pthread_detach(tid);
+	continue;
+
         receive_message(client_fd);
 
 
