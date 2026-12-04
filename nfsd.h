@@ -14,7 +14,7 @@ int create_server_socket(char *port);
 int client_accept(int server_fd);
 int send_all(int client_fd, const char *data, size_t length);
 void receive_message(int client_fd);
-int list_message();
+int list_message(int client_fd);
 int open_message(char mode, int fd, int client_fd, char *name);
 int close_message(int client_file, int client_fd);
 int read_message(int client_file, int client_fd, int length);

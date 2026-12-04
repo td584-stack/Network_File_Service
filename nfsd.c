@@ -145,8 +145,83 @@ void send_text(int client_fd, const char *message, size_t length){
 //messages from client
 //
 //LI
-int list_message(){
-    //TODO
+int list_message(int client_fd){
+    DIR *dir = opendir(".");
+
+    if (dir == NULL) {
+        perror("opendir");
+        send_error(client_fd, 10);
+        return -1;
+    }
+
+    size_t capacity = 4096;
+    size_t used = 0;
+    char *response = malloc(capacity);
+
+    if (response == NULL) {
+        perror("malloc");
+        closedir(dir);
+        send_error(client_fd, 10);
+        return -1;
+    }
+
+    struct dirent *entry;
+
+    while ((entry = readdir(dir)) != NULL) {
+        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) {
+            continue;
+        }
+
+        char status = '-';
+        OpenFile *ptr = file_list;
+
+        while (ptr != NULL) {
+            if (strcmp(ptr->filename, entry->d_name) == 0) {
+                status = (ptr->mode == 'R') ? 'r' : 'w';
+                break;
+            }
+            ptr = ptr->next;
+        }
+
+        size_t needed = strlen(entry->d_name) + 3;
+
+        if (used + needed > capacity) {
+            size_t new_capacity = capacity * 2;
+            while (used + needed > new_capacity) {
+                new_capacity *= 2;
+            }
+
+            char *new_response = realloc(response, new_capacity);
+
+            if (new_response == NULL) {
+                perror("realloc");
+                free(response);
+                closedir(dir);
+                send_error(client_fd, 10);
+                return -1;
+            }
+
+            response = new_response;
+            capacity = new_capacity;
+        }
+
+        int written = snprintf(response + used, capacity - used, "%c %s\n", status, entry->d_name);
+
+        if (written < 0 || (size_t)written >= capacity - used) {
+            free(response);
+            closedir(dir);
+            send_error(client_fd, 10);
+            return -1;
+        }
+
+        used += (size_t)written;
+    }
+
+    closedir(dir);
+    send_text(client_fd, response, (int)used);
+
+    free(response);
+    return 0;
 }
 
 //OP
@@ -498,7 +573,14 @@ void receive_message(int client_fd) {
 
             // Handle messages
             if (strcmp(message_type, "LI") == 0) {
-                // TODO: Handle list request
+                char *type = strtok(message, "|");
+                char *extra = strtok(NULL, "|");
+                if(type == NULL || extra != NULL) {
+                    send_error(client_fd, 1);
+                }
+                else {
+                    list_message(client_fd);
+                }
             }
 
             else if (strcmp(message_type, "OP") == 0) {
